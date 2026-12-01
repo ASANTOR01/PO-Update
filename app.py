@@ -20,8 +20,9 @@ from po_core import (
 
 st.set_page_config(page_title="PO → Excel Extractor", page_icon="📄", layout="wide")
 st.title("📄 Purchase Order → Excel summary")
-st.caption("Upload PO PDFs (old WBDCSBC… layout and/or new BF27… layout – detected automatically), "
-           "process them, and download one consolidated sheet.")
+st.caption("Upload PO PDFs (old WBDCSBC… layout, new BF27… layout and sample POs such as "
+           "Pre_FS – detected automatically), process them, and download one consolidated sheet. "
+           "Sizes not printed on a PO are written as 0.")
 
 # --------------------------------------------------------------------------- #
 # Sidebar options. These only change how results are *presented/exported*, so
@@ -37,8 +38,6 @@ with st.sidebar:
     pc_formula = st.checkbox("Pc as =SUM formula", value=True,
                              help="Matches the template: Pc = SUM of the size columns. "
                                   "Untick to write the quantity printed on the PDF as a plain number.")
-    zero_fill = st.checkbox("Write 0 for blank sizes", value=True,
-                            help="Untick to leave blank PDF size cells empty in Excel.")
     strip_dashes = st.checkbox("Remove '---' after colour names", value=False,
                                help="The BF27… layout prints '---' when a colour has no wash/dye text.")
     lookup_hdrs = st.checkbox("Include lookup headers (right-hand block)", value=True,
@@ -80,7 +79,7 @@ if results:
 
     summary = pd.DataFrame([{
         "File": r.file_label,
-        "Layout": "New (BF27…)" if r.layout == LAYOUT_BF else "Old (WBDCSBC…)",
+        "Layout": "New (BF27… / Pre_FS)" if r.layout == LAYOUT_BF else "Old (WBDCSBC…)",
         "Item rows": len(r.rows),
         "Pieces (parsed)": sum(x["Pc"] for x in r.rows),
         "Pieces (PO TOTAL)": r.printed_total_pcs,
@@ -95,7 +94,8 @@ if results:
                 for w in r.warnings:
                     st.write("•", w)
 
-    df = build_dataframe(results, blank_sizes_as_zero=zero_fill,
+    # Sizes that are not printed on a PO are always written as 0.
+    df = build_dataframe(results, blank_sizes_as_zero=True,
                          include_fabrication=fabrication, strip_dashes=strip_dashes)
     st.subheader(f"Preview ({len(df):,} rows)")
     st.dataframe(df, hide_index=True, use_container_width=True)
