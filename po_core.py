@@ -1,8 +1,15 @@
 """
-po_core.py  (v3 - supports two buyer PO layouts)
-================================================
+po_core.py  (v4 - supports two buyer PO layouts + their variants)
+=================================================================
 v3: size header may show any run of sizes (e.g. XS S M L only for women's POs);
     one PDF may contain several POs (TOTALs are added up, Dispatch No./ETD per PO).
+v4: sample / pre-production POs (e.g. "Pre_FS_Epyllion"):
+    - order numbers like TRS0015692
+    - the header prints ONLY the sizes that have a quantity, packed from the left
+      ("Order No. M L ..."), even a single size ("Order No. S ...")
+    - quantity unit "piece(s)" instead of "PCS"
+    - empty Dispatch No. -> File column = file name + Lot (e.g. "Pre_FS_Epyllion - Zalando")
+    Sizes that are not printed on a PO are written as 0.
 Core logic for the PO extractor: PDF parsing + Excel export.
 Free of any UI code so it can be tested / reused from a script.
 
@@ -67,8 +74,19 @@ STYLE_JOINER = "   "
 LAYOUT_LEGACY = "legacy"
 LAYOUT_BF = "bf"
 
+# Distance between two size columns (pt) on the BF layout. Only needed when a
+# page header prints a single size, so the spacing can't be measured.
+DEFAULT_SIZE_PITCH = 21.3
+
+# Header words that start the right-hand block of the BF page header
+# ("Delivery Address", "VAT Registration No.", ...). Values of the left-hand
+# fields (Dispatch No., Lot) always sit left of this block.
+_RIGHT_BLOCK_WORDS = {"Delivery", "VAT", "Phone", "Fax", "Bank", "Account"}
+
 # Row-level regexes (layout independent)
-RE_ORDER = re.compile(r"^\d{2}[A-Z]{2,}[A-Z]*\d+$")                    # 26TRHK02215 / 26TR007256
+# Order No.: letters + digits, e.g. 26TRHK02215 / 26TR007256 / TRS0015692.
+# (Safe to keep broad: an item row also needs a Style No. like I036893.3IT.GD.03 next to it.)
+RE_ORDER = re.compile(r"^(?=[A-Z0-9]*\d)(?=[A-Z0-9]*[A-Z])[A-Z0-9]{6,}$")
 RE_STYLE_NO = re.compile(r"^[A-Z0-9]+(?:\.[A-Z0-9]+){2,}$")             # I036893.3IT.GD.03
 RE_LEGACY_STYLE_HEADER = re.compile(r"^(?P<name>.+?)\s+-\s+(?P<code>\S+)$")
 RE_LEGACY_ETD = re.compile(r"(\d{1,2})\s+([A-Za-z]{3})\s+(\d{2,4})")    # 15 Oct 26
@@ -134,14 +152,17 @@ def file_label_from_name(filename: str) -> str:
     return f"{m.group(1)}[{m.group(2)}]" if m else stem
 
 
-def _bf_label(dispatch_no: Optional[str], filename: str) -> str:
+def _bf_label(dispatch_no: Optional[str], filename: str, lot: Optional[str] = None) -> str:
     """
     Label for new-format POs: Dispatch No. + the trailing download counter of the
     file name, e.g. 'BF27E02001_LOT_1_UW0287_28__53_.pdf' -> 'BF27E02001[53]'.
+    POs without a Dispatch No. (sample orders) use the file name + Lot, e.g.
+    'Pre_FS_Epyllion.pdf', Lot 'Zalando' -> 'Pre_FS_Epyllion - Zalando'.
     (Edit here if you prefer a different File-column convention.)
     """
     if not dispatch_no:
-        return file_label_from_name(filename)
+        base = file_label_from_name(filename)
+        return f"{base} - {lot}" if lot else base
     stem = re.sub(r"\.pdf$", "", filename.strip(), flags=re.I)
     m = re.search(r"[_\s(](\d+)[_)]*$", stem)
     return f"{dispatch_no}[{m.group(1)}]" if m else dispatch_no
@@ -203,33 +224,49 @@ def _is_size_header(line: list[dict]) -> bool:
     """
     Table header line = a line carrying the size labels.
 
-    The size run varies by style: men's POs print XS..XXL, women's POs may print
-    only XS S M L (e.g. BF27E02002). So accept any 3+ distinct size labels, or
-    2+ when the line also carries the 'Order No.' column title.
+    The printed size run varies: XS..XXL, XS..L, or - on sample POs - only the
+    sizes that have a quantity, down to a single one ("Order No. M Quanity ...").
+    So accept 3+ distinct size labels, or 1+ when the line also carries the
+    'Order No.' column title.
     """
     texts = [w["text"] for w in line]
     found = {t for t in texts if t in SIZES}
-    return len(found) >= 3 or (len(found) >= 2 and "Order" in texts)
+    return len(found) >= 3 or (len(found) >= 1 and "Order" in texts and "No." in texts)
 
 
-def _size_header_centers(line: list[dict]) -> Optional[tuple[dict, float]]:
+def _size_header_centers(line: list[dict]) -> Optional[tuple[dict, Optional[float]]]:
     """
     ({size: x_center}, column_pitch) for the sizes actually printed in a header
     line (any subset of SIZES, in order), else None.
+
+    The PDF packs the printed size columns next to each other (a header "S L"
+    has L in the 2nd column), so the pitch is the average distance between
+    consecutive printed labels. With a single label the pitch is None and the
+    caller falls back to the last known / default pitch.
     """
     centers: dict[str, float] = {}
     for w in line:
         if w["text"] in SIZES and w["text"] not in centers:
             centers[w["text"]] = _center(w)
     present = [s for s in SIZES if s in centers]
-    if len(present) < 2:
+    if not present:
         return None
     xs = [centers[s] for s in present]
     if any(b <= a for a, b in zip(xs, xs[1:])):      # labels must run left -> right
         return None
-    first_i, last_i = SIZES.index(present[0]), SIZES.index(present[-1])
-    pitch = (xs[-1] - xs[0]) / (last_i - first_i)
+    pitch = (xs[-1] - xs[0]) / (len(xs) - 1) if len(xs) > 1 else None
     return {s: centers[s] for s in present}, pitch
+
+
+def _left_field_value(line: list[dict], label_words: int, right_x: float) -> Optional[str]:
+    """
+    Value of a left-hand page-header field such as 'Dispatch No. BF27E02002' or
+    'Lot Zalando': the words after the label that sit left of the right-hand
+    block. Returns None when the field is empty (e.g. 'Dispatch No.' followed
+    only by the delivery address 'Musterlager' on the far right).
+    """
+    vals = [w["text"] for w in line[label_words:] if w["x0"] < right_x]
+    return " ".join(vals).strip() or None
 
 
 def detect_layout(pages_text: list[str]) -> str:
@@ -288,12 +325,16 @@ def _parse_pages(pages: list[list[list[dict]]], layout: str, filename: str) -> P
     header = None
     etd: Optional[datetime] = None
     block_pcs, block_amt = 0, 0.0           # running totals since last Subtotal
-    dispatch_no = None
+    dispatch_no = lot = None
+    pitch = DEFAULT_SIZE_PITCH              # last measured size-column spacing
     total_pcs, total_amt, totals_seen = 0, 0.0, 0
 
     for page_no, lines in enumerate(pages, start=1):
         # ---- page-level fields (BF layout only) ---------------------------
         if is_bf:
+            right_xs = [w["x0"] for l in lines for w in l
+                        if w["text"] in _RIGHT_BLOCK_WORDS and w["x0"] > 250]
+            right_x = min(right_xs) if right_xs else 450.0
             for line in lines:
                 text = _line_text(line)
                 m = RE_BF_ETD.search(text)
@@ -303,8 +344,10 @@ def _parse_pages(pages: list[list[list[dict]]], layout: str, filename: str) -> P
                         etd = datetime(y, mo, d)
                     except ValueError:
                         result.warnings.append(f"Page {page_no}: invalid Requested ETD '{m.group(0)}'.")
-                if line[0]["text"] == "Dispatch" and len(line) > 2 and line[1]["text"] == "No.":
-                    dispatch_no = line[2]["text"]
+                if line[0]["text"] == "Dispatch" and len(line) > 1 and line[1]["text"] == "No.":
+                    dispatch_no = _left_field_value(line, 2, right_x)   # None if empty
+                if line[0]["text"] == "Lot":
+                    lot = _left_field_value(line, 1, right_x)
 
         in_table = False
         for line in lines:
@@ -315,7 +358,10 @@ def _parse_pages(pages: list[list[list[dict]]], layout: str, filename: str) -> P
             if _is_size_header(line):
                 parsed = _size_header_centers(line)
                 if parsed:
-                    header = parsed
+                    centers, measured = parsed
+                    if measured:                # single size -> keep last known spacing
+                        pitch = measured
+                    header = (centers, pitch)
                     in_table = True
                 else:
                     result.warnings.append(f"Page {page_no}: could not read the size header '{text}'.")
@@ -349,7 +395,7 @@ def _parse_pages(pages: list[list[list[dict]]], layout: str, filename: str) -> P
                 if row:
                     row["Sty"], row["Fabrication"] = style, fabrication
                     row["File"] = result.file_label
-                    row["_dispatch"] = dispatch_no
+                    row["_dispatch"], row["_lot"] = dispatch_no, lot
                     result.rows.append(row)
                     block_pcs += row["Pc"]
                     block_amt += row["Pc"] * row["Price"]
@@ -373,14 +419,15 @@ def _parse_pages(pages: list[list[list[dict]]], layout: str, filename: str) -> P
     if is_bf:
         labels = []
         for r in result.rows:
-            r["File"] = _bf_label(r["_dispatch"], filename)
+            r["File"] = _bf_label(r["_dispatch"], filename, r["_lot"])
             labels.append(r["File"])
         if labels:
             result.file_label = ", ".join(dict.fromkeys(labels))   # unique, in order
         else:
-            result.file_label = _bf_label(dispatch_no, filename)
+            result.file_label = _bf_label(dispatch_no, filename, lot)
     for r in result.rows:
         r.pop("_dispatch", None)
+        r.pop("_lot", None)
 
     _reconcile(result)
     return result
@@ -430,8 +477,9 @@ def _parse_item_line(line, fmt: NumFmt, is_bf: bool, header, etd_page,
     # Tail columns right of XXL.
     tail = [w["text"] for w in rest if _center(w) >= size_zone_end]
     if is_bf:
-        # ["1.000", "PCS", "16,93", "USD"]
-        nums = [t for t in tail if t not in ("PCS", "USD")]
+        # ["1.000", "PCS", "16,93", "USD"]  or  ["1", "piece(s)", "15,88", "USD"]
+        # Keep only the numbers, whatever the unit / currency words are.
+        nums = [t for t in tail if fmt.re_int.match(t) or fmt.re_dec.match(t)]
         if len(nums) < 2 or not fmt.re_int.match(nums[0]) or not fmt.re_dec.match(nums[1]):
             result.warnings.append(f"{order_no}: could not read Quantity/Unit Price (page {page_no}): {tail}")
             return None
